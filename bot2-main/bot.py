@@ -160,10 +160,11 @@ async def set_user_mute(user_id_str: str, muted: bool):
         await db.execute("UPDATE users SET muted=? WHERE user_id=?", (1 if muted else 0, user_id_str))
         await db.commit()
 
-def format_header(alias: str, user_id_str: str, is_vip: bool) -> str:
-    if is_vip:
-        return f"👑 <b>[VIP] {alias}</b>\n🆔 <code>{user_id_str}</code>\n"
-    return f"<b>{alias}</b>\n🆔 <code>{user_id_str}</code>\n"
+def format_header(alias: str, is_vip: bool, user_id_str: str = None) -> str:
+    base = f"👑 <b>[VIP] {alias}</b>\n" if is_vip else f"<b>{alias}</b>\n"
+    if user_id_str:
+        return f"{base}🆔 <code>{user_id_str}</code>\n"
+    return base
 
 def contains_blocked_link(text: str) -> bool:
     if not text:
@@ -353,6 +354,7 @@ async def execute_broadcast(
     origin_msg_ids: list = None,
     reply_map: dict = None,
     is_album: bool = False,
+    admin_kwargs: dict = None,
     **kwargs
 ):
     async with aiosqlite.connect(DB_FILE) as db:
@@ -381,7 +383,8 @@ async def execute_broadcast(
             continue
 
         target_reply_id = reply_map.get(u_id_str) if reply_map else None
-        tasks.append(safe_send(int(u_id), func, reply_to_id=target_reply_id, **kwargs))
+        send_kwargs = admin_kwargs if (admin_kwargs and u_id_str == ADMIN_ID) else kwargs
+        tasks.append(safe_send(int(u_id), func, reply_to_id=target_reply_id, **send_kwargs))
 
         if len(tasks) >= batch_size:
             results.extend(await asyncio.gather(*tasks))
@@ -414,15 +417,16 @@ async def enqueue_broadcast(
     origin_msg_ids: list = None,
     reply_map: dict = None,
     is_album: bool = False,
+    admin_kwargs: dict = None,
     **kwargs
 ):
-    await BROADCAST_QUEUE.put((sender_id_str, func, origin_msg_ids, reply_map, is_album, kwargs))
+    await BROADCAST_QUEUE.put((sender_id_str, func, origin_msg_ids, reply_map, is_album, admin_kwargs, kwargs))
 
 async def broadcast_worker():
     """Processes broadcasts sequentially so concurrent users never exceed Telegram limits."""
     logging.info("Safe Rate-Limited Broadcast Worker Started.")
     while True:
-        sender_id_str, func, origin_msg_ids, reply_map, is_album, kwargs = await BROADCAST_QUEUE.get()
+        sender_id_str, func, origin_msg_ids, reply_map, is_album, admin_kwargs, kwargs = await BROADCAST_QUEUE.get()
         try:
             await execute_broadcast(
                 sender_id_str=sender_id_str,
@@ -430,6 +434,7 @@ async def broadcast_worker():
                 origin_msg_ids=origin_msg_ids,
                 reply_map=reply_map,
                 is_album=is_album,
+                admin_kwargs=admin_kwargs,
                 **kwargs
             )
             await asyncio.sleep(0.5)
@@ -438,21 +443,31 @@ async def broadcast_worker():
         finally:
             BROADCAST_QUEUE.task_done()
 
-async def broadcast_album(group_id: str, sender_id_str: str, header_text: str, reply_to_msg_id: int = None):
+async def broadcast_album(
+    group_id: str,
+    sender_id_str: str,
+    public_header: str,
+    admin_header: str,
+    reply_to_msg_id: int = None
+):
     await asyncio.sleep(2.0)
     album_items = ALBUMS.pop(group_id, [])
     if not album_items:
         return
 
-    media_group = []
+    public_media = []
+    admin_media = []
     origin_ids = []
     for i, item in enumerate(album_items):
         origin_ids.append(item["message_id"])
-        caption = f"{header_text}\n{item['caption']}" if (i == 0 and item["caption"]) else (header_text if i == 0 else "")
+        pub_caption = f"{public_header}\n{item['caption']}" if (i == 0 and item["caption"]) else (public_header if i == 0 else "")
+        adm_caption = f"{admin_header}\n{item['caption']}" if (i == 0 and item["caption"]) else (admin_header if i == 0 else "")
         if item["type"] == "photo":
-            media_group.append(InputMediaPhoto(media=item["file_id"], caption=caption))
+            public_media.append(InputMediaPhoto(media=item["file_id"], caption=pub_caption))
+            admin_media.append(InputMediaPhoto(media=item["file_id"], caption=adm_caption))
         else:
-            media_group.append(InputMediaVideo(media=item["file_id"], caption=caption))
+            public_media.append(InputMediaVideo(media=item["file_id"], caption=pub_caption))
+            admin_media.append(InputMediaVideo(media=item["file_id"], caption=adm_caption))
 
     reply_map = await get_reply_map(sender_id_str, reply_to_msg_id) if reply_to_msg_id else {}
     await enqueue_broadcast(
@@ -461,7 +476,8 @@ async def broadcast_album(group_id: str, sender_id_str: str, header_text: str, r
         origin_msg_ids=origin_ids,
         reply_map=reply_map,
         is_album=True,
-        media=media_group
+        admin_kwargs={"media": admin_media},
+        media=public_media
     )
 
 # ================== ADMIN PANEL COMMANDS ==================
@@ -864,7 +880,6 @@ async def button_handler(call: CallbackQuery):
         text = (
             f"👤 <b>Your Profile</b>\n━━━━━━━━━━━━━━━━━━\n"
             f"<b>Alias:</b> {u_data['alias']}\n"
-            f"<b>Chat ID:</b> <code>{user_id_str}</code>\n"
             f"<b>Status:</b> {status_label}\n"
             f"<b>Lobby:</b> {mute_label}\n"
             f"<b>Sent:</b> {u_data['media_count']}\n━━━━━━━━━━━━━━━━━━"
@@ -965,19 +980,23 @@ async def handle_media(message: Message):
 
     # --- NORMAL LOBBY FLOW ---
     await update_user_activity(user_id_str)
-    header_text = format_header(user["alias"], user_id_str, user["vip"])
+    public_header = format_header(user["alias"], user["vip"])
+    admin_header = format_header(user["alias"], user["vip"], user_id_str)
     replied_msg_id = message.reply_to_message.message_id if message.reply_to_message else None
 
     # --- 1. TEXT ---
     if message.text:
         reply_map = await get_reply_map(user_id_str, replied_msg_id) if replied_msg_id else {}
-        full_text = f"{header_text}━━━━━━━━━━\n{html.escape(message.text)}"
+        escaped_text = html.escape(message.text)
+        public_text = f"{public_header}━━━━━━━━━━\n{escaped_text}"
+        admin_text = f"{admin_header}━━━━━━━━━━\n{escaped_text}"
         await enqueue_broadcast(
             user_id_str,
             bot.send_message,
             origin_msg_ids=[message.message_id],
             reply_map=reply_map,
-            text=full_text
+            admin_kwargs={"text": admin_text},
+            text=public_text
         )
         return
 
@@ -988,15 +1007,17 @@ async def handle_media(message: Message):
 
     if not group_id:
         reply_map = await get_reply_map(user_id_str, replied_msg_id) if replied_msg_id else {}
-        caption = f"{header_text}\n{raw_caption}" if raw_caption else header_text
+        pub_caption = f"{public_header}\n{raw_caption}" if raw_caption else public_header
+        adm_caption = f"{admin_header}\n{raw_caption}" if raw_caption else admin_header
         if is_photo:
             await enqueue_broadcast(
                 user_id_str,
                 bot.send_photo,
                 origin_msg_ids=[message.message_id],
                 reply_map=reply_map,
+                admin_kwargs={"photo": file_id, "caption": adm_caption},
                 photo=file_id,
-                caption=caption
+                caption=pub_caption
             )
         else:
             await enqueue_broadcast(
@@ -1004,13 +1025,14 @@ async def handle_media(message: Message):
                 bot.send_video,
                 origin_msg_ids=[message.message_id],
                 reply_map=reply_map,
+                admin_kwargs={"video": file_id, "caption": adm_caption},
                 video=file_id,
-                caption=caption
+                caption=pub_caption
             )
     else:
         if group_id not in ALBUMS:
             ALBUMS[group_id] = []
-            asyncio.create_task(broadcast_album(group_id, user_id_str, header_text, replied_msg_id))
+            asyncio.create_task(broadcast_album(group_id, user_id_str, public_header, admin_header, replied_msg_id))
 
         ALBUMS[group_id].append({
             "type": "photo" if is_photo else "video",
